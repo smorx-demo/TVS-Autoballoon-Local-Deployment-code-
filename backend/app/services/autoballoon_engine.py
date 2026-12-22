@@ -3481,51 +3481,110 @@ _EXTRACTOR_CATEGORY = {
 }
 
 
+def _upright_copy(
+    doc: fitz.Document,
+) -> tuple[fitz.Document, list[fitz.Matrix | None], list[fitz.Matrix | None]]:
+    """
+    Copy of doc with every page rotation cleared.
+
+    The drawing extractor and balloon layout read page.rect, which is the rotated
+    view, while text and path coordinates stay in the unrotated mediabox. Clearing
+    rotation puts both in one space. The returned matrices map that upright space
+    back to the original mediabox (derotation) and the original mediabox onto the
+    upright page (rotation). Pages that were already upright have None.
+    """
+    work = fitz.open()
+    work.insert_pdf(doc)
+    derot: list[fitz.Matrix | None] = []
+    rot: list[fitz.Matrix | None] = []
+    for page in work:
+        if page.rotation:
+            derot.append(fitz.Matrix(page.derotation_matrix))
+            rot.append(fitz.Matrix(page.rotation_matrix))
+            page.remove_rotation()
+        else:
+            derot.append(None)
+            rot.append(None)
+    return work, derot, rot
+
+
+def _map_rect(rect: fitz.Rect, mat: fitz.Matrix | None) -> fitz.Rect:
+    box = fitz.Rect(rect)
+    return box if mat is None else box * mat
+
+
+def _map_point(point, mat: fitz.Matrix | None) -> fitz.Point:
+    pt = fitz.Point(point)
+    return pt if mat is None else pt * mat
+
+
 def extractor_characteristics(doc: fitz.Document, number_of=None) -> list[Characteristic]:
     """
     Balloon candidates from the drawing-level extractor (same feature list as the TVS
     extraction report). Returns [] when the extractor does not apply, so callers fall back to
-    the legacy detector: SMORX_BALLOON_ENGINE=legacy, rotated pages, or no text layer (OCR).
+    the legacy detector: SMORX_BALLOON_ENGINE=legacy, or no text layer (OCR).
+
+    Rotated sheets are detected on an upright copy and the results are mapped back to the
+    original unrotated mediabox, which is the space draw_balloons uses.
     """
     import os
 
     if os.environ.get("SMORX_BALLOON_ENGINE", "").strip().lower() == "legacy":
         return []
-    if any(p.rotation for p in doc) or not any(p.get_text("text").strip() for p in doc):
+    if not any(p.get_text("text").strip() for p in doc):
         return []
+    work = None
+    derot: list[fitz.Matrix | None] | None = None
+    extract_doc = doc
     try:
-        from .tvs_extractor import _extract
-        feats = _extract(doc).features
-    except Exception:
-        return []
-    # Balloon numbers were assigned once by the extractor (balloon_numbering); never renumber here.
-    # number_of(sheet, point) supplies them instead when the sheet stands for another source whose
-    # report owns the numbering (STEP PMI rendered as a sheet).
-    if number_of is not None:
+        if any(p.rotation for p in doc):
+            work, derot, _rot = _upright_copy(doc)
+            extract_doc = work
+        try:
+            from .tvs_extractor import _extract
+            feats = _extract(extract_doc).features
+        except Exception:
+            return []
+        # Balloon numbers were assigned once by the extractor (balloon_numbering); never renumber here.
+        # number_of(sheet, point) supplies them instead when the sheet stands for another source whose
+        # report owns the numbering (STEP PMI rendered as a sheet). Points are in the original
+        # mediabox, matching the sheet the STEP report was built from.
+        if number_of is not None:
+            for f in feats:
+                mat = derot[f.sheet - 1] if derot and 0 < f.sheet <= len(derot) else None
+                n = number_of(f.sheet, _map_point(f.center, mat))
+                if n is not None:
+                    f.balloon = int(n)
+        feats = sorted(feats, key=lambda f: f.balloon)
+        try:
+            from .balloon_layout import layout_balloons
+            places = layout_balloons(extract_doc, feats)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("balloon layout failed; using default placement")
+            places = {}
+        out = []
         for f in feats:
-            n = number_of(f.sheet, f.center)
-            if n is not None:
-                f.balloon = int(n)
-    feats = sorted(feats, key=lambda f: f.balloon)
-    try:
-        from .balloon_layout import layout_balloons
-        places = layout_balloons(doc, feats)
-    except Exception:
-        import logging
-        logging.getLogger(__name__).exception("balloon layout failed; using default placement")
-        places = {}
-    out = []
-    for f in feats:
-        cat = "gdt" if f.ftype.startswith("GD&T") else _EXTRACTOR_CATEGORY.get(f.ftype, "feature")
-        pl = places.get(f.balloon)
-        out.append(Characteristic(
-            balloon=f.balloon, page=f.sheet, text=f.text, x=float(f.rect.x0), y=float(f.rect.y0),
-            width=float(f.rect.width), height=float(f.rect.height),
-            category=cat, pattern=f"tvs_{f.kind or cat}", family="generic",
-            bx=float(pl.center.x) if pl else None, by=float(pl.center.y) if pl else None,
-            tx=float(pl.tip.x) if pl else None, ty=float(pl.tip.y) if pl else None,
-        ))
-    return out
+            cat = "gdt" if f.ftype.startswith("GD&T") else _EXTRACTOR_CATEGORY.get(f.ftype, "feature")
+            pl = places.get(f.balloon)
+            mat = derot[f.sheet - 1] if derot and 0 < f.sheet <= len(derot) else None
+            rect = _map_rect(f.rect, mat)
+            bx = by = tx = ty = None
+            if pl:
+                center = _map_point(pl.center, mat)
+                tip = _map_point(pl.tip, mat)
+                bx, by = float(center.x), float(center.y)
+                tx, ty = float(tip.x), float(tip.y)
+            out.append(Characteristic(
+                balloon=f.balloon, page=f.sheet, text=f.text, x=float(rect.x0), y=float(rect.y0),
+                width=float(rect.width), height=float(rect.height),
+                category=cat, pattern=f"tvs_{f.kind or cat}", family="generic",
+                bx=bx, by=by, tx=tx, ty=ty,
+            ))
+        return out
+    finally:
+        if work is not None:
+            work.close()
 
 
 def balloon_pdf(

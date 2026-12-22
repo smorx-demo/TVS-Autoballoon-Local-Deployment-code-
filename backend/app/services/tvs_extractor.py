@@ -464,7 +464,20 @@ def _inner_frame(pd: PageData) -> fitz.Rect:
             inner_h = [s for s in hs if pr.y0 + 5 < s.a.y < pr.y1 - 5]
             inner_v = [s for s in vs if pr.x0 + 5 < s.a.x < pr.x1 - 5]
             if len(inner_h) >= 2 and len(inner_v) >= 2:
-                best = fitz.Rect(inner_v[0].a.x, inner_h[0].a.y, inner_v[-1].a.x, inner_h[-1].a.y)
+                # Nested sheet borders:            if len(inner_h) >= 2 and len(inner_v) >= 2:
+                # Nested sheet borders: the drawing frame is the innermost long
+                # rectangle, so zone numbers between the borders stay outside it.
+                mid_y = (pr.y0 + pr.y1) / 2
+                mid_x = (pr.x0 + pr.x1) / 2
+                top = [s for s in inner_h if s.a.y < mid_y]
+                bot = [s for s in inner_h if s.a.y > mid_y]
+                left = [s for s in inner_v if s.a.x < mid_x]
+                right = [s for s in inner_v if s.a.x > mid_x]
+                if top and bot and left and right:
+                    best = fitz.Rect(left[-1].a.x, top[-1].a.y, right[0].a.x, bot[0].a.y)
+                else:
+                    best = fitz.Rect(inner_v[0].a.x, inner_h[0].a.y, inner_v[-1].a.x, inner_h[-1].a.y)
+
     return best or fitz.Rect(pr)
 
 
@@ -566,7 +579,67 @@ def _find_tables(pd: PageData, frame: fitz.Rect) -> list[Table]:
         if len(rows) < 3 and not (len(rows) == 2 and header_first):
             continue
         tables.append(Table(bbox, rows, row_rects, _table_kind(rows), inside))
+    # Title rules sometimes join the drawing geometry, so the ruled component is
+    # the whole sheet and the block is missed. Label clusters still find it.
+    for region in _title_regions_from_labels(pd, frame):
+        if any(
+            t.kind == "title"
+            and (t.rect & region).get_area() > 0.5 * max(region.get_area(), 1.0)
+            for t in tables
+        ):
+            continue
+        inside = [ln for ln in pd.lines if region.contains(ln.center)]
+        tables.append(Table(region, [[" ".join(ln.text for ln in inside)]], [fitz.Rect(region)], "title", inside))
     return tables
+
+
+_TITLE_LABEL = re.compile(
+    r"\b(SCALE|DATE|DRAWN|DRWN|DRN|CHECKED|CHKD|APPROVED|APPD|MATERIAL|MATL|"
+    r"PART\s*NO|DRG\.?\s*NO|DRAWING\s*NO|DRAWING\s*NUMBER|SHEET|SHT|REV|REVISION|TITLE|DESCRIPTION)\b",
+    re.I,
+)
+# Whole-line labels only. Notes such as "REFER SHEET" or "PART NO 123" are not title fields.
+_TITLE_LINE = re.compile(
+    r"^(?:SCALE|DATE|DRAWN|DRWN|DRN|CHECKED|CHKD|APPROVED|APPD|MATERIAL|MATL|"
+    r"PART\s*NO\.?|DRG\.?\s*NO\.?|DRAWING\s*NO\.?|DRAWING\s*NUMBER|SHEET|SHT(?:\s*OF)?|"
+    r"REV|REVISION|TITLE|DESCRIPTION)\s*:?\s*$",
+    re.I,
+)
+
+
+def _title_regions_from_labels(pd: PageData, frame: fitz.Rect) -> list[fitz.Rect]:
+    """Title blocks and repeated header stamps, found from their labels."""
+    labels = [ln for ln in pd.lines if _TITLE_LINE.match(ln.text.strip())]
+    bands = (
+        fitz.Rect(frame.x0, frame.y0, frame.x0 + frame.width * 0.40, frame.y0 + frame.height * 0.18),
+        fitz.Rect(frame.x0 + frame.width * 0.40, frame.y0 + frame.height * 0.72, frame.x1, frame.y1),
+        fitz.Rect(frame.x0 + frame.width * 0.55, frame.y0, frame.x1, frame.y0 + frame.height * 0.45),
+        fitz.Rect(frame.x0, frame.y0 + frame.height * 0.55, frame.x0 + frame.width * 0.45, frame.y1),
+    )
+    regions: list[fitz.Rect] = []
+    for band in bands:
+        hits = [ln for ln in labels if band.contains(ln.center)]
+        kinds = {m.group(1).upper() for ln in hits for m in _TITLE_LABEL.finditer(ln.text)}
+        if len(kinds) < 2:
+            continue
+        box = fitz.Rect(hits[0].rect)
+        for ln in hits[1:]:
+            box |= ln.rect
+        grown = fitz.Rect(box)
+        near = box + (-28, -18, 28, 18)
+        for ln in pd.lines:
+            if (
+                band.contains(ln.center)
+                and near.contains(ln.center)
+                and ln.rect.width < frame.width * 0.35
+                and ln.rect.height < 36
+            ):
+                grown |= ln.rect
+        grown = grown & frame
+        if grown.width >= 40 and grown.height >= 16:
+            regions.append(grown)
+    return regions
+
 
 
 def _table_kind(rows: list[list[str]]) -> str:
